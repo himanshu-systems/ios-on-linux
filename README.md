@@ -143,6 +143,11 @@ scripts/low-memory.sh --undo-no-crashkernel
 sudo rm /etc/systemd/zram-generator.conf                  # zram off at the next reboot
 ```
 
+## Authors
+
+- **Himanshu Chavda** ([@himanshu-systems](https://github.com/himanshu-systems)): idea, testing, maintainer
+- **Claude** (Anthropic's AI model, through Claude Code): research, scripts and docs, written together
+
 ## Credits
 
 [x86Sim](https://github.com/x86sim/x86sim) and the projects it builds on: Darling, dynarmic, metal2vulkan, xtool,
