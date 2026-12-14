@@ -4,7 +4,7 @@ Boot an iPhone simulator on any x86-64 Linux PC with one command, and build, run
 No Mac, no iPhone, nothing paid.
 
 ```sh
-curl -fsSL -o ios-on-linux.run https://github.com/OWNER/ios-on-linux/releases/latest/download/ios-on-linux.run
+curl -fsSL -o ios-on-linux.run https://github.com/himanshu-systems/ios-on-linux/releases/latest/download/ios-on-linux.run
 sh ios-on-linux.run
 ```
 
