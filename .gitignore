@@ -1,0 +1,9 @@
+# build output
+dist/
+
+# local runs: screenshots, logs, sample apps
+measurements/
+apps/
+
+# editor and agent settings
+.claude/settings.local.json

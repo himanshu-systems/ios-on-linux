@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iOS on Linux: how it works</title>
+<meta name="claude:search" content="An explainer of how an iPhone simulator runs on an x86-64 Linux laptop through x86Sim. A layered architecture diagram puts Apple's iOS on top, the x86Sim adapter in the middle and Linux and the hardware below, with one column each for CPU, system calls, graphics and screen; choosing a flow (boot, tap, frame, build, debug) numbers its path step by step. Below: components by layer, build progress, measurements and next steps. Like a system architecture diagram or technical walkthrough.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#111317);--ink:light-dark(#15171c,#eef0f4);--mut:light-dark(#5b616d,#a3a9b5);--rule:light-dark(#e4e6eb,#2a2e36);
+--card:light-dark(#ffffff,#1a1d23);--lin:light-dark(#fdf0e9,#2a1a12);--ios:light-dark(#eaf2ff,#0f1d30);--ad:light-dark(#f1f2f5,#1d2027);
+--or:light-dark(#d9480f,#ff7b45);--bl:light-dark(#0a6ee6,#4ea3ff);--dk:#15171c}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(36px,5vw,72px);padding-inline:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-size:clamp(34px,5vw,52px);line-height:1.05;font-weight:800;letter-spacing:-.02em;margin:0 0 16px;max-width:18ch}
+h2{font-size:clamp(26px,3.2vw,36px);line-height:1.1;font-weight:800;letter-spacing:-.015em;margin:0 0 14px;max-width:26ch}
+h3{font-size:17px;margin:0 0 6px}
+p{max-width:66ch;margin:0 0 12px}
+.lede{font-size:clamp(17px,1.6vw,19px);color:var(--mut);max-width:60ch}
+code{font:500 .88em "JetBrains Mono",ui-monospace,monospace;overflow-wrap:anywhere}
+nav.scroll{display:flex;gap:22px;overflow-x:auto;white-space:nowrap;padding-bottom:14px;margin-bottom:36px;border-bottom:1px solid var(--rule)}
+nav a{flex:none;color:var(--mut);font-weight:500;text-decoration:none;font-size:15px}
+nav a:hover{color:var(--ink)}
+.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:40px;align-items:end;margin-bottom:28px}
+@media(max-width:860px){.top{grid-template-columns:minmax(0,1fr);gap:8px}}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;padding:5px;background:var(--ad);border-radius:12px;width:fit-content;max-width:100%}
+.tabs button{font:600 15px Inter,sans-serif;min-height:44px;padding:0 16px;border:0;border-radius:9px;background:transparent;color:var(--mut);cursor:pointer}
+.tabs button[aria-pressed=true]{background:var(--card);color:var(--ink);box-shadow:0 1px 3px #0002}
+.tabs button:focus-visible{outline:2px solid var(--or);outline-offset:2px}
+.stage{margin-top:22px}
+.dia{overflow-x:auto;margin:0}
+#svg{display:block;width:100%;min-width:720px;height:auto;color:var(--ink);font-family:Inter,sans-serif}
+.node{transition:opacity .25s}
+@media(prefers-reduced-motion:reduce){.node{transition:none}}
+.steps{margin-top:22px;padding-top:20px;border-top:2px solid var(--or)}
+.steps h3{font-size:22px;letter-spacing:-.01em;margin-bottom:14px}
+.steps ol{list-style:none;margin:0;padding:0;counter-reset:s;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:18px 24px}
+.steps li{counter-increment:s;position:relative;padding-left:40px;font-size:15px}
+.steps li::before{content:counter(s);position:absolute;left:0;top:0;width:26px;height:26px;border-radius:50%;background:var(--or);color:#fff;font-weight:800;font-size:13px;display:grid;place-items:center}
+.steps b{display:block;font-size:15px}
+.steps span{color:var(--mut)}
+.layers{display:grid;gap:44px}
+.layer{display:grid;grid-template-columns:220px minmax(0,1fr);gap:28px;border-top:2px solid var(--ink);padding-top:18px}
+@media(max-width:760px){.layer{grid-template-columns:minmax(0,1fr);gap:8px}}
+.chip{display:inline-block;width:14px;height:14px;border-radius:4px;margin-right:8px;vertical-align:-2px}
+.row{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1.6fr) minmax(0,.9fr) minmax(0,1fr);gap:16px;padding:12px 0;border-bottom:1px solid var(--rule);font-size:15px}
+.row b{font-weight:600}
+.row .m{color:var(--mut)}
+@media(max-width:760px){.row{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 16px}.row>:nth-child(2){grid-column:1/-1;grid-row:2}}
+.st{font-weight:600}.st::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--or);margin-right:8px;vertical-align:1px}
+.st.no{color:var(--mut)}.st.no::before{background:transparent;border:2px solid var(--mut);width:6px;height:6px}
+.track{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));margin-top:34px;position:relative}
+.track::before{content:"";position:absolute;left:0;right:0;top:15px;height:3px;background:var(--rule)}
+.track::after{content:"";position:absolute;left:0;width:50%;top:15px;height:3px;background:var(--or)}
+.track div{position:relative;padding-right:12px}
+.track i{display:grid;place-items:center;width:33px;height:33px;border-radius:50%;background:var(--or);color:#fff;font-style:normal;font-weight:800;font-size:15px;position:relative}
+.track div.p i{background:var(--bg);border:3px solid var(--rule);color:var(--mut)}
+.track div.now i{border-color:var(--or);color:var(--or)}
+.track b{display:block;margin-top:12px;font-size:15px}
+.track small{display:block;color:var(--mut);font-size:14px;line-height:1.4;margin-top:2px}
+@media(max-width:760px){.track{grid-template-columns:minmax(0,1fr);gap:18px}.track::before,.track::after{display:none}.track div{display:grid;grid-template-columns:33px minmax(0,1fr);gap:0 14px}.track b{margin-top:4px}.track small{grid-column:2}}
+.dark{background:var(--dk);color:#eef0f4}
+.dark .lede{color:#a3a9b5}
+.figs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:32px;margin-top:30px}
+@media(max-width:860px){.figs{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.fig b{display:block;font-size:clamp(40px,5.5vw,64px);line-height:1;font-weight:800;letter-spacing:-.03em}
+.fig b.a{color:#ff7b45}
+.fig span{display:block;margin-top:10px;color:#c3c8d1;font-size:15px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:56px}
+@media(max-width:860px){.two{grid-template-columns:minmax(0,1fr);gap:36px}}
+.files div{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.3fr);gap:16px;padding:11px 0;border-bottom:1px solid var(--rule);font-size:15px}
+.files div span{color:var(--mut)}
+.next ol{margin:0;padding-left:22px}.next li{margin-bottom:10px}
+.choice{display:grid;gap:14px}
+.choice div{background:#ffffff0f;border-radius:12px;padding:18px 20px}
+.choice b{display:block;font-size:18px;margin-bottom:4px}
+.choice span{color:#c3c8d1}
+</style>
+</head>
+<body>
+
+<section class="band" style="padding-bottom:40px">
+<div class="wrap">
+<nav class="scroll"><a href="#flow">The flow</a><a href="#parts">Components</a><a href="#build">Building an app</a><a href="#numbers">Measured here</a><a href="#ours">What we added</a><a href="#next">Next</a></nav>
+<div class="top">
+<h1>Apple's iOS, running on a Linux laptop</h1>
+<p class="lede" style="margin:0">No Mac and no virtual machine. Apple's own iOS 27.2 simulator runs as Linux processes; x86Sim sits in between and translates each layer: CPU instructions, system calls, graphics and the screen.</p>
+</div>
+<div id="flow" class="tabs" role="group" aria-label="Choose a flow">
+<button data-f="boot" aria-pressed="true">Boot</button>
+<button data-f="tap" aria-pressed="false">Tap</button>
+<button data-f="frame" aria-pressed="false">Frame</button>
+<button data-f="build" aria-pressed="false">Build &amp; run</button>
+<button data-f="debug" aria-pressed="false">Debug</button>
+</div>
+<div class="stage">
+<figure class="dia">
+<svg id="svg" viewBox="0 0 1000 520" role="img" aria-label="Layered architecture: Linux desktop on top, Apple's iOS below it, the x86Sim adapter under that, and Linux with the hardware at the bottom; one column each for CPU, system calls, graphics, and screen and input. The chosen flow's steps are numbered.">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--or)"/></marker></defs>
+<g id="bg"></g><g id="ed"></g><g id="nd"></g>
+</svg>
+</figure>
+<div class="steps" aria-live="polite"><h3 id="st-t"></h3><ol id="st-l"></ol></div>
+</div>
+</div>
+</section>
+
+<section id="parts" class="band" style="background:var(--ad)">
+<div class="wrap">
+<h2>Three layers: Apple's code, the adapter, and Linux</h2>
+<p class="lede">Nearly everything is C, C++ or Rust. The speed cost comes from translating ARM instructions while they run, not from the languages.</p>
+<div class="layers" id="layers" style="margin-top:36px"></div>
+</div>
+</section>
+
+<section id="build" class="band">
+<div class="wrap">
+<h2>The Flutter build is three steps away, and the next one is yours</h2>
+<p class="lede">The iOS SDK only ships inside Xcode, and Apple serves Xcode only to an Apple ID that has accepted the free Apple Developer Agreement.</p>
+<div class="track" id="track"></div>
+</div>
+</section>
+
+<section id="numbers" class="band dark">
+<div class="wrap">
+<h2>The first boot on 6.1 GB of RAM worked, with zram carrying the load</h2>
+<div class="figs">
+<div class="fig"><b class="a">106 s</b><span>First boot to the home screen, with pre-translation running. x86Sim's developers measure about 14 s once it has finished.</span></div>
+<div class="fig"><b>3.1 GB</b><span>Phone memory in RAM during that boot, plus 2.6 GB compressed in zram.</span></div>
+<div class="fig"><b>36</b><span>iOS background programs with the slim profile, instead of the default 117.</span></div>
+<div class="fig"><b>7.75 GB</b><span>iOS 27.2 download from Apple; 28 GB once unpacked.</span></div>
+</div>
+<p class="lede" style="margin-top:34px">Still to measure after pre-translation: idle memory, a normal boot and the frame rate. They decide between more RAM and the native x86 mode.</p>
+</div>
+</section>
+
+<section id="ours" class="band">
+<div class="wrap two">
+<div>
+<h2>What this project added</h2>
+<div class="files" id="files"></div>
+</div>
+<div>
+<h2>A fix this laptop needed</h2>
+<p>Swift has no build for Ubuntu 26.04 yet, so x86Sim installs the 24.04 build. That build looks for libxml2 2.9 and ICU 74; 26.04 ships newer versions of both.</p>
+<p>We took the two libraries from Ubuntu's 24.04 archive, checked them against Ubuntu's published SHA-256 sums, and put them in Swift's own folder with their search path pointing there. Nothing system-wide changed, and every Swift tool now loads.</p>
+<p style="color:var(--mut)">Swift's own lldb still lacks Python 3.12, so debugging uses the system lldb.</p>
+</div>
+</div>
+</section>
+
+<section id="next" class="band dark">
+<div class="wrap two">
+<div class="next">
+<h2>Next</h2>
+<ol>
+<li>You: accept the free Apple Developer Agreement at developer.apple.com/account.</li>
+<li>Download Xcode with <code>x86sim dev setup xcode</code> and build the iOS SDK from it.</li>
+<li>Boot the phone and run <code>x86sim dev run</code> in <code>apps/hello_flutter</code>.</li>
+<li>Measure idle memory, a normal boot and the frame rate.</li>
+</ol>
+</div>
+<div>
+<h2>Then choose</h2>
+<div class="choice">
+<div><b>If RAM is the limit</b><span>16 GB removes swapping, the main cause of stutter here.</span></div>
+<div><b>If the CPU is the limit</b><span>Build the native x86 mode: iOS 26's x86 simulator code run directly, an estimated 2–5× the CPU speed and about half the memory, but no newer than iOS 26.</span></div>
+</div>
+</div>
+</div>
+</section>
+
+<script>
+{
+const $=id=>document.getElementById(id),NS='http://www.w3.org/2000/svg';
+const mk=(t,a,txt)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e};
+
+/* grid: 4 concern columns, 4 layer rows */
+const X0=168,CW=190,G=17,cx=c=>X0+c*(CW+G),span=(a,b)=>[cx(a),cx(b)+CW-cx(a)];
+const COLS=['CPU','System calls','Graphics','Screen & input'];
+const ROWS=[{y:62,h:76,t:'Linux desktop',s:'what you use',f:'var(--lin)',c:'var(--or)'},
+{y:180,h:76,t:'iOS',s:"Apple's ARM64 code",f:'var(--ios)',c:'var(--bl)'},
+{y:298,h:84,t:'x86Sim adapter',s:'translates each layer',f:'var(--ad)',c:'currentColor'},
+{y:424,h:76,t:'Linux & hardware',s:'this laptop',f:'var(--lin)',c:'var(--or)'}];
+const N={
+term:{r:0,c:[0,0],t:'Terminal',s:'flutter · swift · lldb'},
+cli:{r:0,c:[1,2],t:'x86sim launcher',s:'Rust · systemd scopes · CLI'},
+hub:{r:0,c:[3,3],t:'Hub window',s:'127.0.0.1:7380'},
+app:{r:1,c:[0,0],t:'Your app',s:'Runner.app'},
+ios:{r:1,c:[1,2],t:'iOS 27.2 runtime',s:'SpringBoard · backboardd · UIKit'},
+jit:{r:2,c:[0,0],t:'Translator',s:'ARM64 → x86-64'},
+dar:{r:2,c:[1,1],t:'Darling',s:'Mach, XNU → Linux'},
+mtl:{r:2,c:[2,2],t:'mtlvk',s:'Metal → Vulkan'},
+std:{r:2,c:[3,3],t:'Stand-ins',s:'frame ring · touch'},
+cpu:{r:3,c:[0,0],t:'Ryzen 5 5600H',s:'12 threads'},
+ker:{r:3,c:[1,1],t:'Linux 7.0',s:'syscalls · cgroups'},
+gpu:{r:3,c:[2,2],t:'GTX 1650',s:'Vulkan'},
+ram:{r:3,c:[3,3],t:'RAM 6.1 GB',s:'+ 3.1 GB zram'}};
+for(const k in N){const n=N[k],R=ROWS[n.r],[x,w]=span(...n.c);Object.assign(n,{x,y:R.y+10,w,h:R.h-20})}
+
+/* flows: steps tied to nodes; edges between step numbers */
+const F={
+boot:{t:'Booting the phone',s:[
+['cli','x86sim start','Creates a systemd scope with memory limits and a Darling container.'],
+['ios','iOS starts','launchd_sim starts SpringBoard and 36 background programs (slim profile).'],
+['jit','Translator','Runs their ARM code from the pre-translated image, or translates it on the fly.'],
+['cpu','Ryzen','Executes the x86 result.'],
+['dar','Darling','Receives every iOS system call and Mach message.'],
+['ker','Linux kernel','Gets them as ordinary Linux calls.']],e:[[1,2],[2,3],[3,4],[2,5],[5,6]]},
+tap:{t:'A tap',s:[
+['hub','Hub window','You click the phone.'],
+['std','indigohid','The launcher sends the touch down a Unix socket to indigohid.'],
+['ios','backboardd','Apple\'s SimulatorHID receives it, as on a Mac.'],
+['app','Your app','UIKit delivers the touch.']],e:[[1,2],[2,3],[3,4]]},
+frame:{t:'A frame on screen',s:[
+['app','Your app','Draws its views.'],
+['ios','Render server','iOS composites the screen with Metal.'],
+['mtl','mtlvk','Translates the Metal calls and shaders to Vulkan.'],
+['gpu','GTX 1650','Renders the frame.'],
+['std','SimFramebuffer','Copies the finished frame into a 3-slot shared-memory ring.'],
+['hub','Hub window','Reads the ring and shows the frame.']],e:[[1,2],[2,3],[3,4],[2,5],[5,6]]},
+build:{t:'Building and running an app',s:[
+['term','x86sim dev run','Builds the Flutter project: flutter assemble, Swift and xtool against the iOS SDK.'],
+['cli','Install','Installs the ad-hoc-signed Runner.app into the phone and launches it.'],
+['app','Your app','Starts like any iOS app.'],
+['jit','Translator','Runs its new ARM code on the JIT until it is pre-translated.']],e:[[1,2],[2,3],[3,4]]},
+debug:{t:'Debugging with LLDB',s:[
+['term','x86sim debug','Starts lldb on Linux.'],
+['jit','GDB stub','lldb connects to a stub inside the translator: no debugserver can see translated code.'],
+['app','Your app','Breakpoints, stepping, backtraces and variables work on its code.']],e:[[1,2,'L'],[2,3]]}};
+
+/* static background: column heads, layer bands, layer labels */
+const bg=$('bg');
+COLS.forEach((c,i)=>bg.append(mk('text',{x:cx(i),y:32,'font-size':12,'font-weight':600,fill:'currentColor','fill-opacity':.55},c)));
+COLS.forEach((c,i)=>bg.append(mk('line',{x1:cx(i),x2:cx(i)+CW,y1:42,y2:42,stroke:'currentColor','stroke-opacity':.25})));
+ROWS.forEach(R=>{bg.append(mk('rect',{x:0,y:R.y,width:1000,height:R.h,rx:14,fill:R.f}));
+bg.append(mk('text',{x:18,y:R.y+R.h/2-3,'font-size':15,'font-weight':800,fill:R.c},R.t));
+bg.append(mk('text',{x:18,y:R.y+R.h/2+16,'font-size':12,fill:'currentColor','fill-opacity':.6},R.s))});
+
+/* nodes */
+const nd=$('nd'),V={};
+for(const k in N){const n=N[k],g=mk('g',{class:'node'});
+const r=mk('rect',{x:n.x,y:n.y,width:n.w,height:n.h,rx:10,fill:'var(--card)',stroke:'currentColor','stroke-opacity':.12});
+g.append(r,mk('text',{x:n.x+16,y:n.y+n.h/2-3,'font-size':15,'font-weight':700,fill:'currentColor'},n.t),mk('text',{x:n.x+16,y:n.y+n.h/2+15,'font-size':12,fill:'currentColor','fill-opacity':.6},n.s));
+const b=mk('g',{opacity:0});b.append(mk('circle',{cx:n.x+n.w-18,cy:n.y+n.h/2,r:13,fill:'var(--or)'}));const bt=mk('text',{x:n.x+n.w-18,y:n.y+n.h/2+4.5,'text-anchor':'middle','font-size':13,'font-weight':800,fill:'#fff'});b.append(bt);g.append(b);
+nd.append(g);V[k]={g,r,b,bt}}
+
+/* orthogonal connector between two nodes; vertical when they share x-range */
+const cl=(v,a,b)=>Math.max(a,Math.min(b,v));
+function path(A,B,off,side){
+ if(side==='L'){const g=A.x-9,ay=A.y+A.h,my=ay+21;return `M${A.x+22} ${ay}V${my}H${g}V${B.y-21}H${B.x+22}V${B.y}`}
+ if(A.r===B.r){const l=A.x<B.x,y=A.y+A.h/2+off;return `M${l?A.x+A.w:A.x} ${y}H${l?B.x:B.x+B.w}`}
+ const dn=B.r>A.r,ay=dn?A.y+A.h:A.y,by=dn?B.y:B.y+B.h;
+ const ax=cl((B.x+B.w/2),A.x+28,A.x+A.w-28)+off,bx=cl(ax,B.x+28,B.x+B.w-28);
+ if(Math.abs(ax-bx)<1)return `M${ax} ${ay}V${by}`;
+ const my=dn?ay+21:ay-21;return `M${ax} ${ay}V${my}H${bx}V${by}`}
+
+function show(f){
+ const d=F[f],ids=d.s.map(s=>s[0]),on=new Set(ids);
+ for(const k in V){const o=on.has(k),v=V[k];v.g.style.opacity=o?1:.38;v.r.setAttribute('stroke',o?'var(--or)':'currentColor');v.r.setAttribute('stroke-opacity',o?1:.12);v.r.setAttribute('stroke-width',o?2:1);
+  const i=ids.indexOf(k);v.b.setAttribute('opacity',o?1:0);v.bt.textContent=i+1}
+ const ed=$('ed');ed.textContent='';const seen={};
+ for(const[a,b,sd]of d.e){const A=N[ids[a-1]],B=N[ids[b-1]],key=[ids[a-1],ids[b-1]].sort().join();const off=seen[key]?14:0;seen[key]=1;
+  ed.append(mk('path',{d:path(A,B,off,sd),fill:'none',stroke:'var(--or)','stroke-width':2.5,'stroke-linejoin':'round','marker-end':'url(#ar)'}))}
+ $('st-t').textContent=d.t;
+ const ol=$('st-l');ol.textContent='';for(const[,h,t]of d.s){const li=document.createElement('li');const b=document.createElement('b');b.textContent=h;const s=document.createElement('span');s.textContent=t;li.append(b,s);ol.append(li)}
+ document.querySelectorAll('.tabs button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.f===f))}
+document.querySelectorAll('.tabs button').forEach(b=>b.addEventListener('click',()=>show(b.dataset.f)));
+show('boot');
+
+/* components by layer */
+const L=[
+{t:'iOS',s:"Apple's code, unchanged",c:'var(--bl)',r:[
+['iOS 27.2 simulator runtime','SpringBoard, UIKit and the system daemons (build 24B8117)','Apple, arm64','Installed, 28 GB',1],
+['Your app','The Flutter Runner.app, built for the arm64 simulator','Dart, Swift','Waiting on the iOS SDK',0]]},
+{t:'x86Sim adapter',s:'translates each layer',c:'var(--ink)',r:[
+['Translator','libarm64jit on dynarmic: pre-translated image, JIT and interpreter; hosts the GDB stub','C++','Working',1],
+['Darling','Loads Mach-O programs; answers XNU system calls and Mach messages','C, Objective-C, C++','Working, no root',1],
+['mtlvk','Metal graphics and shaders to Vulkan (metal2vulkan)','Rust','Working on the GTX 1650',1],
+['Stand-ins','Screen and frame ring (simfb), touch (indigohid), audio, IOSurface','Rust, C, Obj-C','Working',1],
+['Launcher, CLI and hub','Boots phones, applies limits, draws the window','Rust, JavaScript','v0.13.3',1]]},
+{t:'Linux tools',s:'build and debug',c:'var(--or)',r:[
+['Flutter','The app framework and Dart tools','Dart, C++','3.50.3',1],
+['Swift','Compiles the iOS side; x86Sim\'s compiler fix included','C++, Swift','6.4.3, with the library fix',1],
+['xtool, CocoaPods, pymobiledevice3','Packaging, plugins, device tools','Swift, Ruby, Python','Installed',1],
+['iOS SDK','Headers and libraries from Xcode','Apple','Waiting on the agreement',0]]}];
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+$('layers').innerHTML=L.map(l=>'<div class="layer"><div><h3><span class="chip" style="background:'+l.c+'"></span>'+esc(l.t)+'</h3><span style="color:var(--mut)">'+esc(l.s)+'</span></div><div>'+l.r.map(r=>'<div class="row"><b>'+esc(r[0])+'</b><span class="m">'+esc(r[1])+'</span><span class="m">'+esc(r[2])+'</span><span class="st'+(r[4]?'':' no')+'">'+esc(r[3])+'</span></div>').join('')+'</div></div>').join('');
+
+/* build track */
+const T=[['Flutter project','apps/hello_flutter',2],['Toolchain','Swift, xtool, CocoaPods',2],['Apple ID','Signed in',2],['Developer Agreement','You, on Apple\'s website',1],['iOS SDK','x86sim dev setup xcode',0],['Run on the phone','x86sim dev run',0]];
+$('track').innerHTML=T.map((s,i)=>'<div class="'+(s[2]==2?'':s[2]==1?'p now':'p')+'"><i>'+(s[2]==2?'<svg viewBox="0 0 16 16" width="16" height="16" aria-label="done" style="min-width:0"><path d="M3 8.5l3.2 3L13 4.5" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>':i+1)+'</i><b>'+esc(s[0])+'</b><small>'+esc(s[1])+'</small></div>').join('');
+
+/* project files */
+const O=[['scripts/doctor.sh','Read-only check of CPU, kernel, RAM, Vulkan, GPU and disk'],['scripts/install-x86sim.sh','Downloads x86Sim, verifies the checksum, adds the commands'],['scripts/low-memory.sh','zram, unused crash-kernel memory, x86Sim limits'],['ios-on-linux','One command: picks settings by RAM, tunes and starts a phone'],['scripts/build-package.sh','Packs everything into one .run file for other Linux PCs'],['docs/','Research, memory, native x86 mode, this page']];
+$('files').innerHTML=O.map(r=>'<div><code>'+esc(r[0])+'</code><span>'+esc(r[1])+'</span></div>').join('');
+}
+</script>
+</body>
+</html>

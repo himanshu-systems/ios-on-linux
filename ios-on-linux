@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# ios-on-linux - an iPhone simulator on any x86-64 Linux PC, set up for its RAM, in one command.
+#
+# It drives x86Sim (github.com/x86sim/x86sim), which runs Apple's own iOS Simulator runtime on Linux.
+#
+#   ios-on-linux setup          everything up to a booted iPhone: check this PC, install x86Sim, free memory,
+#                               download iOS from Apple, create and trim a phone, boot it, open its window
+#   ios-on-linux start | stop   boot or shut down the phone
+#   ios-on-linux open           open the phone's window (the x86Sim hub)
+#   ios-on-linux status         phones, memory and limits
+#   ios-on-linux plan           the RAM tier and the settings it picks (changes nothing)
+#   ios-on-linux check          the read-only PC check
+#   ios-on-linux tune           re-apply the tier's settings to the phone
+#
+#   ios-on-linux dev-setup      everything to build apps: packages, Swift (+ fixes), xtool, CocoaPods, Flutter,
+#                               Apple ID sign-in and the iOS SDK from Xcode
+#   ios-on-linux new NAME       a new Flutter app in ./NAME
+#   ios-on-linux run [DIR]      build the app in DIR (default .), install it on the phone and launch it
+#
+#   ios-on-linux uninstall      remove x86Sim's commands and AppImage (iOS, phones and toolchains stay)
+#
+# Settings (environment): IOL_TIER=small|medium|large  IOL_PHONE=phone  IOL_MODEL="iPhone 17 Pro"
+#                         IOL_RUNTIME=24B8117  IOL_YES=1 (answer yes to every question)
+
+set -euo pipefail
+
+VERSION=0.2.0
+SELF=$(readlink -f "$0")
+HERE=$(dirname "$SELF")
+SCRIPTS="$HERE/scripts"
+BIN="$HOME/.local/bin"
+DATA="$HOME/.local/share/x86sim"
+PHONE=${IOL_PHONE:-phone}
+MODEL=${IOL_MODEL:-iPhone 17 Pro}
+RUNTIME=${IOL_RUNTIME:-24B8117}     # iOS 27.2, x86Sim's default
+FLUTTER_DIR=${IOL_FLUTTER_DIR:-$HOME/development/flutter}
+
+if [ -t 1 ]; then B=$'\e[1m'; Y=$'\e[33m'; G=$'\e[32m'; N=$'\e[0m'; else B='' Y='' G='' N=''; fi
+say()  { printf '\n%s== %s%s\n' "$B" "$*" "$N"; }
+note() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
+good() { printf '%s%s%s\n' "$G" "$*" "$N"; }
+run()  { printf '+ %s\n' "$*"; "$@"; }
+die()  { printf '%s\n' "$*" >&2; exit 1; }
+ask()  { # ask "question" -> 0 on yes
+  [ "${IOL_YES:-0}" = 1 ] && { echo "$1 yes (IOL_YES=1)"; return 0; }
+  [ -t 0 ] || return 1
+  local a; read -r -p "$1 [y/N] " a; [[ "$a" =~ ^[Yy] ]]
+}
+pause() { [ -t 0 ] && [ "${IOL_YES:-0}" != 1 ] && read -r -p "$1 Press Enter when done. " _ || true; }
+need_x86sim() { command -v x86sim >/dev/null || die "x86Sim is not installed: run 'ios-on-linux setup' first."; }
+case ":$PATH:" in *":$BIN:"*) ;; *) export PATH="$BIN:$PATH" ;; esac
+[ -x "$FLUTTER_DIR/bin/flutter" ] && export PATH="$FLUTTER_DIR/bin:$PATH"
+
+# ---- RAM tiers -------------------------------------------------------------------------------------------------
+mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+mem_gib=$(awk -v k="$mem_kb" 'BEGIN { printf "%.1f", k/1048576 }')
+avail_gib() { awk '/^MemAvailable:/ {printf "%.1f", $2/1048576}' /proc/meminfo; }
+tier=${IOL_TIER:-}
+if [ -z "$tier" ]; then
+  if   [ "$mem_kb" -lt $((7 * 1048576 + 524288)) ]; then tier=small    # under 7.5 GiB usable: an "8 GB" PC or less
+  elif [ "$mem_kb" -lt $((15 * 1048576)) ];         then tier=medium
+  else tier=large; fi
+fi
+case "$tier" in
+  small)  JOBS=slim PRESET=minimal WALLET=off FIDELITY=fast LIMITS="X86SIM_MAX_DEVICES=1 X86SIM_MIN_FREE_MEM=2G X86SIM_DEVICE_SWAP=on" ZRAM=yes ;;
+  medium) JOBS=std  PRESET=lean    WALLET=off FIDELITY=high LIMITS="X86SIM_MAX_DEVICES=1" ZRAM=yes ;;
+  large)  JOBS=std  PRESET=full    WALLET=on  FIDELITY=high LIMITS="" ZRAM=no ;;
+  *) die "IOL_TIER must be small, medium or large (got '$tier')" ;;
+esac
+
+plan() {
+  cat <<EOF
+${B}ios-on-linux $VERSION${N}
+RAM usable by Linux: ${mem_gib} GiB (available now: $(avail_gib) GiB)  ->  tier: ${B}$tier${N}
+
+  Phone                    $PHONE ($MODEL, iOS runtime $RUNTIME)
+  Boot profile (A64_JOBS)  $JOBS$( [ "$JOBS" = slim ] && echo "      36 iOS programs instead of 117" )
+  Feature set              $PRESET$( [ "$PRESET" = minimal ] && echo "   no wallpaper, widgets, search, Siri, maps, photos, files, location" )
+  Wallet                   $WALLET
+  Screen quality           $FIDELITY$( [ "$FIDELITY" = fast ] && echo "      3x iPhone drawn at 2x: 44% of the pixels" )
+  x86Sim limits            ${LIMITS:-defaults}
+  Compressed RAM (zram)    $( [ "$ZRAM" = yes ] && echo "recommended" || echo "not needed" )
+EOF
+  [ "$tier" = small ] && note "
+Under x86Sim's 8 GB minimum: it works (an idle phone needs ~0.8 GB once warmed up), but close browsers
+while it boots. An app that needs notifications, location or photos: IOL_TIER=medium ios-on-linux start"
+  return 0
+}
+
+have_runtime() { compgen -G "$DATA/runtimes/ios-*-$RUNTIME-arm64" >/dev/null; }
+have_phone()   { x86sim aot sim status 2>/dev/null | awk -v n="$PHONE" '$1==n {f=1} END {exit !f}'; }
+phone_up()     { x86sim aot sim status 2>/dev/null | awk -v n="$PHONE" '$1==n && /running/ {f=1} END {exit !f}'; }
+
+# ---- phone ------------------------------------------------------------------------------------------------------
+cmd_tune() {
+  need_x86sim
+  say "Trimming '$PHONE' for tier $tier (applies at its next boot)"
+  run x86sim aot --device "$PHONE" features preset "$PRESET"
+  run x86sim aot --device "$PHONE" features set wallet "$WALLET"
+  run x86sim --phone "$PHONE" fidelity "$FIDELITY"
+  run x86sim gpu "$PHONE" set auto
+}
+
+cmd_start() {
+  need_x86sim
+  have_phone || die "No phone named '$PHONE': run 'ios-on-linux setup'."
+  if phone_up; then good "'$PHONE' is already running."; return 0; fi
+  if ! x86sim limits check "$PHONE" >/dev/null 2>&1; then
+    note "x86Sim would refuse to boot now:"; x86sim limits check "$PHONE" || true
+    die "Close some programs (browsers first) and try again. Available now: $(avail_gib) GiB."
+  fi
+  say "Booting '$PHONE' (boot profile $JOBS). The first boot also pre-translates iOS: allow a few minutes."
+  local t0=$SECONDS
+  A64_JOBS=$JOBS run x86sim start "$PHONE"
+  run x86sim --phone "$PHONE" wait home >/dev/null
+  good "Home screen after $((SECONDS - t0)) s."
+}
+
+cmd_open() {
+  need_x86sim
+  ( cd "$HOME" && A64_JOBS=$JOBS setsid nohup x86sim-hub >/dev/null 2>&1 </dev/null & )
+  echo "Opening the phone's window (x86Sim hub). Address, if it does not appear: http://127.0.0.1:7380/"
+}
+
+desktop_entry() {
+  local d="$HOME/.local/share/applications"; mkdir -p "$d"
+  cat > "$d/ios-on-linux.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=iPhone Simulator
+Comment=Boot the iOS simulator (x86Sim) and open its window
+Exec=sh -c '"$SELF" start; "$SELF" open'
+Icon=phone
+Terminal=true
+Categories=Development;
+EOF
+  echo "App menu entry: 'iPhone Simulator' (boots the phone and opens its window)."
+}
+
+cmd_setup() {
+  plan
+
+  say "1/7 Checking this PC"
+  if ! "$SCRIPTS/doctor.sh"; then
+    note "The check found FAIL lines above."; ask "Continue anyway?" || exit 1
+  fi
+
+  say "2/7 Installing x86Sim (in your home folder, no root)"
+  for t in curl jq sha256sum; do command -v "$t" >/dev/null || die "Missing: $t. Install it with your package manager, then run setup again."; done
+  "$SCRIPTS/install-x86sim.sh" "${IOL_X86SIM_TAG:-latest}"
+  x86sim version
+
+  say "3/7 Making room in RAM"
+  if [ "$ZRAM" = yes ]; then
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -q zram; then echo "zram is already on."
+    elif ask "Turn on compressed RAM (zram)? Needs your password (sudo)."; then "$SCRIPTS/low-memory.sh" --zram
+    else echo "Skipped. Later: $SCRIPTS/low-memory.sh --zram"; fi
+    if [ "$(cat /sys/kernel/kexec_crash_size 2>/dev/null || echo 0)" -gt 0 ] && grep -qs '^USE_KDUMP=0' /etc/default/kdump-tools; then
+      if ask "Free the RAM reserved for crash dumps (kdump is off)? Needs sudo; applies after a reboot."; then
+        "$SCRIPTS/low-memory.sh" --no-crashkernel
+      fi
+    fi
+  else echo "Enough RAM: nothing to change."; fi
+  if [ -n "$LIMITS" ]; then
+    # shellcheck disable=SC2086
+    run x86sim limits set $LIMITS
+  fi
+
+  say "4/7 Downloading iOS from Apple (about 8 GB, once)"
+  if have_runtime; then echo "iOS runtime $RUNTIME is already installed."
+  else
+    df_gb=$(df -Pk "$HOME" | awk 'NR==2 {print int($4/1048576)}')
+    [ "$df_gb" -ge 45 ] || die "Only ${df_gb} GB free in $HOME: iOS needs about 45 GB while it downloads and unpacks."
+    run x86sim runtime fetch "$RUNTIME"
+  fi
+
+  say "5/7 Creating the phone"
+  if have_phone; then echo "'$PHONE' already exists."
+  else run x86sim device create --model "$MODEL" "$PHONE"; fi
+  cmd_tune
+
+  say "6/7 Booting it"
+  cmd_start
+
+  say "7/7 Opening its window"
+  cmd_open
+  desktop_entry
+
+  cat <<EOF
+
+${B}Done.${N} The iPhone is running. Next time: the 'iPhone Simulator' entry in your app menu, or
+  ios-on-linux start && ios-on-linux open
+To build and run your own apps:  ios-on-linux dev-setup
+EOF
+}
+
+# ---- app development --------------------------------------------------------------------------------------------
+cmd_dev_setup() {
+  need_x86sim
+  say "1/6 System packages (build tools, libimobiledevice, openssl)"
+  local pkgs="build-essential git zip unzip curl pkg-config libimobiledevice-dev libssl-dev libcurl4-openssl-dev libxml2-dev libncurses6 python3 python3-venv usbmuxd poppler-utils libheif-examples ninja-build rsync"
+  if command -v apt-get >/dev/null; then
+    # shellcheck disable=SC2086
+    if dpkg -s $pkgs >/dev/null 2>&1; then echo "Already installed."
+    elif ask "Install them with apt? Needs your password (sudo)."; then
+      # shellcheck disable=SC2086
+      run sudo apt-get install -y $pkgs
+    else note "Skipped: xtool's build may fail without them."; fi
+  else
+    note "Not an apt system: install your distribution's equivalents of: $pkgs"
+  fi
+
+  say "2/6 Swift (from swift.org, into your home folder)"
+  local i; for i in 1 2 3; do x86sim dev setup swift && break; note "Download failed (try $i of 3); retrying in 20 s."; sleep 20; done
+  "$SCRIPTS/fix-swift-libs.sh"
+
+  say "3/6 xtool, rcodesign, ipsw, pymobiledevice3 (xtool builds from source: about 7 minutes)"
+  # 'toolchain' exits 1 while the iOS SDK is missing; that is step 6.
+  x86sim dev setup toolchain || true
+  run x86sim dev setup cocoapods
+
+  say "4/6 Flutter"
+  if command -v flutter >/dev/null; then echo "Flutter is there: $(command -v flutter)"
+  elif ask "Install Flutter (stable) into $FLUTTER_DIR? About 2 GB."; then
+    mkdir -p "$(dirname "$FLUTTER_DIR")"
+    run git clone --depth 1 -b stable https://github.com/flutter/flutter.git "$FLUTTER_DIR"
+    export PATH="$FLUTTER_DIR/bin:$PATH"
+    flutter --disable-analytics >/dev/null 2>&1 || true
+    flutter --version
+    note "Add Flutter to your PATH: echo 'export PATH=\"$FLUTTER_DIR/bin:\$PATH\"' >> ~/.bashrc"
+  else echo "Skipped (Swift and other app kinds still work)."; fi
+
+  say "5/6 Apple ID (free) for Apple's iOS SDK"
+  cat <<EOF
+Apple ships the iOS SDK only inside Xcode, and downloads it only for an Apple ID that has:
+  - signed in here (you type the password and the 2FA code; nothing is stored outside your keyring), and
+  - accepted the free Apple Developer Agreement once at https://developer.apple.com/account
+    (no paid membership: skip anything that asks for \$99).
+Apple's licence allows Xcode and its SDKs only on Apple computers; using them on Linux is your own risk.
+EOF
+  if x86sim account status 2>/dev/null | grep -q 'session: *works'; then echo "Signed in."
+  else run x86sim account login; fi
+  until ! x86sim account status 2>/dev/null | grep -q 'not registered as an Apple Developer'; do
+    note "Apple says this Apple ID has not accepted the Apple Developer Agreement yet."
+    echo "Open https://developer.apple.com/account, sign in, accept the agreement."
+    [ -t 0 ] || die "Run 'ios-on-linux dev-setup' again once it is accepted."
+    pause "Then come back here."
+  done
+
+  say "6/6 Xcode and the iOS SDK (a large download from Apple)"
+  run x86sim dev setup xcode
+  x86sim dev status | grep -E 'simulator builds' || true
+  good "Ready to build. Try:  ios-on-linux new hello && ios-on-linux run hello"
+}
+
+cmd_new() {
+  local name=${1:?usage: ios-on-linux new NAME}
+  command -v flutter >/dev/null || die "Flutter is not installed: run 'ios-on-linux dev-setup'."
+  run flutter create --platforms ios --org dev.ioslinux "$name"
+}
+
+cmd_run() {
+  local dir=${1:-.}
+  need_x86sim
+  [ -d "$dir" ] || die "No such folder: $dir"
+  phone_up || cmd_start
+  say "Building $dir and running it on '$PHONE'"
+  ( cd "$dir" && run x86sim dev run . --phone "$PHONE" )
+}
+
+cmd_status() {
+  need_x86sim
+  say "Phones"; x86sim aot sim status || true
+  say "Memory"; free -h; swapon --show 2>/dev/null || true
+  say "Limits"; x86sim limits || true
+}
+
+cmd_uninstall() {
+  say "Removing x86Sim's commands and AppImage"
+  echo "Keeps iOS runtimes and phones ($DATA) and toolchains (~/.local/share/x86sim-dev): remove those by hand."
+  ask "Remove $BIN/x86sim, $BIN/x86sim-hub, the menu entry and ~/Applications/x86sim?" || exit 1
+  x86sim stop "$PHONE" 2>/dev/null || true
+  rm -f "$BIN/x86sim" "$BIN/x86sim-hub" "$HOME/.local/share/applications/ios-on-linux.desktop"
+  rm -rf "${X86SIM_DIR:-$HOME/Applications/x86sim}"
+  echo "Done. zram stays on. Undo the crash-kernel change: $SCRIPTS/low-memory.sh --undo-no-crashkernel"
+}
+
+case "${1:-}" in
+  setup)      cmd_setup ;;
+  start)      cmd_start ;;
+  stop)       need_x86sim; run x86sim stop "$PHONE" ;;
+  open)       cmd_open ;;
+  status)     cmd_status ;;
+  plan)       plan ;;
+  check)      "$SCRIPTS/doctor.sh" ;;
+  tune)       cmd_tune ;;
+  dev-setup)  cmd_dev_setup ;;
+  new)        shift; cmd_new "$@" ;;
+  run)        shift; cmd_run "$@" ;;
+  uninstall)  cmd_uninstall ;;
+  version|--version) echo "ios-on-linux $VERSION" ;;
+  ""|help|-h|--help) sed -n '2,25p' "$SELF" | sed 's/^# \{0,1\}//' ;;
+  *) die "Unknown command: $1 (ios-on-linux help)" ;;
+esac

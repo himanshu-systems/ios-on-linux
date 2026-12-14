@@ -1,0 +1,50 @@
+name: check and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          sudo apt-get install -y shellcheck
+          shellcheck -S warning ios-on-linux scripts/*.sh
+      - name: syntax and read-only commands
+        run: |
+          for f in ios-on-linux scripts/*.sh; do bash -n "$f"; done
+          ./ios-on-linux help
+          ./ios-on-linux plan
+      - name: build the one-file installer
+        run: |
+          scripts/build-package.sh
+          sh dist/ios-on-linux.run --install-only
+          ~/.local/bin/ios-on-linux version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-on-linux
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: check the tag matches VERSION
+        run: |
+          v=$(sed -n 's/^VERSION=//p' ios-on-linux)
+          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "tag ${GITHUB_REF_NAME} but VERSION=$v"; exit 1; }
+      - run: scripts/build-package.sh
+      - name: publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.run dist/SHA256SUMS --title "$GITHUB_REF_NAME" --generate-notes
